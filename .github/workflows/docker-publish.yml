@@ -1,41 +1,23 @@
 # Build the Docker image for linux/amd64 and linux/arm64 and push it to Docker
-# Hub on every release, as one multi-platform tag (one separate image per
-# platform, so users only download their own).
+# Hub when a release is published, as one multi-platform tag (one separate
+# image per platform, so users only download their own).
+#
+# Releases are created manually. Their tag is the image's own version, e.g.
+# 1.0.0 (no leading "v"); CHANGELOG.md needs a section for it, which also
+# names the Argdown version the image contains. The image is tagged with that
+# version and, unless the release is marked as a pre-release, with `latest`.
 #
 # Each platform builds natively in its own job and runs the full test suite
 # (test.sh) before anything is pushed. A final job combines the per-platform
-# images into one tag.
+# images into one tag, only if both platforms succeeded.
 # See https://docs.docker.com/build/ci/github-actions/multi-platform/
-#
-# Pushes to main and pull requests only build and test.
-#
-# It can also be run manually (workflow_dispatch) from any branch or tag:
-# without "publish", it only builds and tests; with "publish", it also pushes
-# the image under the given version. That allows (re-)publishing a version
-# independently of where its git tag points, e.g. after a failed release build
-# was fixed.
 name: Docker Image Docker Hub Push
 
 on:
+  # "published" fires when a release goes public, whether it is published
+  # directly or from a draft; saving a draft does not trigger it.
   release:
     types: [published]
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      publish:
-        description: Push the image to Docker Hub (otherwise only build and test)
-        type: boolean
-        default: false
-      version:
-        description: Version to publish as, e.g. 2.0.0 (required with "publish")
-        type: string
-        default: ''
-      latest:
-        description: Also tag as latest (with "publish"; ignored for pre-release versions like 2.1.0-rc.1)
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -48,9 +30,8 @@ jobs:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     strategy:
-      # Let every platform finish, so one failure doesn't hide the other. A
-      # release still needs both: the merge job only runs if every build
-      # succeeded.
+      # Let every platform finish, so one failure doesn't hide the other. The
+      # merge job still needs both: it only runs if every build succeeded.
       fail-fast: false
       matrix:
         include:
@@ -62,13 +43,18 @@ jobs:
       - name: Check out the repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Check publish inputs
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
+      # Fail before building if the release tag is no plain version or the
+      # changelog lacks its section.
+      - name: Check release tag
         env:
-          VERSION: ${{ inputs.version }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "❌ Publishing needs a version like 2.0.0 or 2.1.0-rc.1, got: '$VERSION'"
+          if ! echo "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "❌ The release tag must be a version like 1.0.0 or 1.1.0-rc.1 (no leading 'v'), got: '$TAG'"
+            exit 1
+          fi
+          if ! grep -Fq "## [$TAG]" CHANGELOG.md; then
+            echo "❌ CHANGELOG.md has no section '## [$TAG]'"
             exit 1
           fi
 
@@ -80,7 +66,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Same tag rules as in the merge job, so the version label is right.
+      # Same version as in the merge job, so the version label is right.
       - name: Extract metadata (labels) for Docker
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -88,7 +74,7 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.version }}
+            type=raw,value=${{ github.event.release.tag_name }}
 
       - name: Build image for testing
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -101,10 +87,11 @@ jobs:
           cache-to: type=gha,scope=${{ env.PLATFORM_PAIR }},mode=max
 
       - name: Run test suite
+        env:
+          TEST_IMAGE: argdown-test
         run: bash test.sh --no-build
 
       - name: Log in to Docker Hub
-        if: github.event_name == 'release' || inputs.publish
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -112,7 +99,6 @@ jobs:
 
       # Reuses the cache from the test build, so this doesn't rebuild.
       - name: Push image by digest
-        if: github.event_name == 'release' || inputs.publish
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -125,14 +111,12 @@ jobs:
           cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
 
       - name: Export digest
-        if: github.event_name == 'release' || inputs.publish
         run: |
           mkdir -p "${{ runner.temp }}/digests"
           DIGEST="${{ steps.push.outputs.digest }}"
           touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
 
       - name: Upload digest
-        if: github.event_name == 'release' || inputs.publish
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ env.PLATFORM_PAIR }}
@@ -142,7 +126,6 @@ jobs:
 
   merge:
     name: Publish multi-platform tag
-    if: github.event_name == 'release' || inputs.publish
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -162,19 +145,17 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # The release tag (checked in the build job), plus `latest` unless the
+      # release is marked as a pre-release.
       - name: Extract metadata (tags) for Docker
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           flavor: latest=false
-          # The version comes from the git tag on releases and from the
-          # "version" input on manual runs. `latest` is set for releases and
-          # for manual runs with "latest" ticked, but never for pre-releases
-          # (manual versions with a suffix such as -rc.1 count as such).
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.version }}
-            type=raw,value=latest,enable=${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.latest && !contains(inputs.version, '-')) }}
+            type=raw,value=${{ github.event.release.tag_name }}
+            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
 
       - name: Create multi-platform tag
         working-directory: ${{ runner.temp }}/digests
@@ -187,4 +168,4 @@ jobs:
             $(printf '${{ env.IMAGE }}@sha256:%s ' *)
 
       - name: Inspect image
-        run: docker buildx imagetools inspect "${{ env.IMAGE }}:${{ steps.meta.outputs.version }}"
+        run: docker buildx imagetools inspect "${{ env.IMAGE }}:${{ github.event.release.tag_name }}"

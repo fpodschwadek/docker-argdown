@@ -4,8 +4,9 @@
 # Usage: bash test.sh [--no-build]
 #
 # Builds the image (unless --no-build is given) and runs every test against
-# it. The image tag defaults to argdown-test; set IMAGE to test another one:
-#   IMAGE=fpod/argdown:2.0.0 bash test.sh --no-build
+# it. The image tag defaults to argdown-test; set TEST_IMAGE to test another
+# one:
+#   TEST_IMAGE=fpod/argdown:2.0.0 bash test.sh --no-build
 #
 # Exits non-zero if any test fails.
 
@@ -13,14 +14,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-IMAGE="${IMAGE:-argdown-test}"
+# Not read from IMAGE: the workflow sets that to the Docker Hub repository.
+IMAGE="${TEST_IMAGE:-argdown-test}"
 BUILD=true
 
 for arg in "$@"; do
   case "$arg" in
     --no-build) BUILD=false ;;
     -h | --help)
-      sed -n '2,10s/^# \{0,1\}//p' "$0"
+      sed -n '2,11s/^# \{0,1\}//p' "$0"
       exit 0
       ;;
     *)
@@ -191,7 +193,10 @@ else
   fail "JSON export to stdout" "$OUTPUT"
 fi
 
-if ! OUTPUT="$(argdown -- json missing.argdown ./json 2>&1)"; then
+# Also check Argdown's message, so that a container that does not start at
+# all does not count as a pass.
+if ! OUTPUT="$(argdown -- json missing.argdown ./json 2>&1)" \
+  && grep -q 'No Argdown files found' <<< "$OUTPUT"; then
   pass "Missing input file fails with a non-zero exit code"
 else
   fail "Missing input file should fail with a non-zero exit code" "$OUTPUT"
