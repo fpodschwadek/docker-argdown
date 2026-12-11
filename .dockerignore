@@ -1,0 +1,4 @@
+# Keep everything out of the build context except what the Dockerfile copies.
+*
+!Dockerfile
+!fonts/
